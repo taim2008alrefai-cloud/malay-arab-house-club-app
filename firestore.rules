@@ -1,0 +1,155 @@
+rules_version = '2';
+
+// نادي البيت العربي الماليزي — Firestore Security Rules (free Spark plan, no Cloud Functions)
+//
+// One Auth account per POSITION. positions/{uid} holds the position.
+// ONE phone per position: positions/{uid}.sessionAuthTime = the auth_time of the
+// approved sign-in. Another phone signing in with the same password has a
+// different auth_time, so every rule below rejects it until an admin approves it.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---------- helpers ----------
+    function signedIn() { return request.auth != null; }
+    function posPath(id) { return /databases/$(database)/documents/positions/$(id); }
+    function me() { return get(posPath(request.auth.uid)).data; }
+
+    // Signed in AND this is the one approved phone of an active position.
+    function active() {
+      return signedIn()
+        && exists(posPath(request.auth.uid))
+        && me().active == true
+        && me().sessionAuthTime == request.auth.token.auth_time;
+    }
+    function isAdmin() { return active() && me().role in ['owner', 'admin']; }
+    function isOwner() { return active() && me().role == 'owner'; }
+    function onlyChanges(keys) {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(keys);
+    }
+    function isOwnerEmail() { return request.auth.token.email == 'owner@club.local'; }
+    function thisSession() { return request.auth.token.auth_time; }
+
+    // ---------- login dropdown (public: title, loginEmail, order) ----------
+    match /publicPositions/{pid} {
+      allow read: if true;
+      allow create: if (signedIn() && request.auth.uid == pid && isOwnerEmail())   // first-time setup
+                    || isOwner();
+      allow update, delete: if isOwner();
+    }
+
+    // ---------- positions ----------
+    match /positions/{pid} {
+      allow read: if active() && (request.auth.uid == pid || isAdmin());
+
+      allow create: if
+        // First-time setup: the owner account creates itself and locks to its phone.
+        (signedIn() && request.auth.uid == pid && isOwnerEmail()
+          && request.resource.data.role == 'owner'
+          && request.resource.data.active == true
+          && request.resource.data.sessionAuthTime == thisSession())
+        // Owner creates a new position (no phone yet).
+        || (isOwner() && pid != request.auth.uid
+          && request.resource.data.role in ['admin', 'member']
+          && request.resource.data.lockedDeviceId == null
+          && request.resource.data.sessionAuthTime == null);
+
+      allow update: if
+        // Claim: a phone takes a FREE position, or the approved phone signs in again.
+        (signedIn() && request.auth.uid == pid
+          && resource.data.active == true
+          && onlyChanges(['lockedDeviceId', 'deviceName', 'sessionAuthTime'])
+          && request.resource.data.sessionAuthTime == thisSession()
+          && request.resource.data.lockedDeviceId is string
+          && (resource.data.lockedDeviceId == null
+              || resource.data.lockedDeviceId == request.resource.data.lockedDeviceId))
+        // Any admin may approve a new phone for any position (including the owner's,
+        // so a lost owner phone can be recovered). The new phone still had to know
+        // that position's password to file the request.
+        || (isAdmin()
+          && onlyChanges(['lockedDeviceId', 'deviceName', 'sessionAuthTime']))
+        // Rename / deactivate: admins manage members; only the owner manages admins.
+        || (isAdmin() && pid != request.auth.uid
+          && (me().role == 'owner' || resource.data.role == 'member')
+          && onlyChanges(['title', 'active', 'order']))
+        // Owner can also change roles (but never to owner).
+        || (isOwner() && pid != request.auth.uid
+          && onlyChanges(['role'])
+          && request.resource.data.role in ['admin', 'member']);
+
+      allow delete: if isOwner() && pid != request.auth.uid;
+    }
+
+    // ---------- device approval requests ----------
+    // id = "{uid}_{deviceId}". Written by the blocked phone, decided by an admin.
+    match /deviceRequests/{reqId} {
+      allow read: if isAdmin();
+      allow create, update: if
+        (signedIn()
+          && reqId == request.auth.uid + '_' + request.resource.data.deviceId
+          && request.resource.data.positionId == request.auth.uid
+          && request.resource.data.authTime == thisSession()
+          && request.resource.data.status == 'pending'
+          && request.resource.data.keys().hasOnly(
+               ['positionId', 'positionTitle', 'deviceId', 'deviceName', 'authTime', 'status', 'requestedAt']))
+        || (isAdmin()
+          && resource != null
+          && onlyChanges(['status', 'decidedBy', 'decidedAt'])
+          && request.resource.data.status in ['approved', 'rejected']);
+      allow delete: if isAdmin();
+    }
+
+    // ---------- tasks ----------
+    // "All tasks": every active position reads everything.
+    // "My tasks":  .where('assignedTo', '==', myUid)
+    match /tasks/{taskId} {
+      allow read: if active();
+      allow create: if isAdmin()
+        && request.resource.data.createdBy == request.auth.uid
+        && exists(/databases/$(database)/documents/publicPositions/$(request.resource.data.assignedTo));
+      allow delete: if isAdmin();
+      // Admin edits anything. Assignee updates progress only.
+      allow update: if isAdmin()
+        || (active()
+            && resource.data.assignedTo == request.auth.uid
+            && onlyChanges(['status', 'checklist', 'notes', 'attachments', 'updatedAt'])
+            && request.resource.data.status in ['not_started', 'in_progress', 'waiting', 'done']);
+    }
+
+    // ---------- in-app notifications (the 🔔 bell) ----------
+    // Written by the app itself (no server on the free plan).
+    match /notifications/{id} {
+      allow read: if active() && resource.data.to == request.auth.uid;
+      allow create: if active()
+        && request.resource.data.from == request.auth.uid
+        && request.resource.data.read == false
+        && request.resource.data.keys().hasOnly(['to', 'from', 'type', 'title', 'body', 'taskId', 'read', 'createdAt'])
+        && exists(/databases/$(database)/documents/publicPositions/$(request.resource.data.to));
+      allow update: if active() && resource.data.to == request.auth.uid && onlyChanges(['read']);
+      allow delete: if active() && resource.data.to == request.auth.uid;
+    }
+
+    // ---------- events & announcements ----------
+    match /events/{eventId} {
+      allow read: if active();
+      allow write: if isAdmin();
+    }
+    match /announcements/{id} {
+      allow read: if active();
+      allow write: if isAdmin();
+    }
+
+    // ---------- expenses ----------
+    match /expenses/{expenseId} {
+      allow read: if isAdmin() || (active() && resource.data.paidBy == request.auth.uid);
+      allow create: if active()
+        && request.resource.data.paidBy == request.auth.uid
+        && request.resource.data.amount is number
+        && request.resource.data.amount > 0;
+      allow update, delete: if isAdmin();
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
