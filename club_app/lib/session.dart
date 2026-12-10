@@ -36,6 +36,10 @@ class Session {
   static Future<String> deviceName() async {
     try {
       final info = DeviceInfoPlugin();
+      if (kIsWeb) {
+        final w = await info.webBrowserInfo;
+        return 'متصفح ${w.browserName.name} (${w.platform ?? ''})';
+      }
       if (defaultTargetPlatform == TargetPlatform.android) {
         final a = await info.androidInfo;
         return '${a.manufacturer} ${a.model}';
@@ -139,13 +143,7 @@ class Session {
     int order = 50,
   }) async {
     final email = '$key@$emailDomain';
-    FirebaseApp helper;
-    try {
-      helper = Firebase.app('creator');
-    } catch (_) {
-      helper = await Firebase.initializeApp(name: 'creator', options: Firebase.app().options);
-    }
-    final helperAuth = FirebaseAuth.instanceFor(app: helper);
+    final helperAuth = await _helperAuth();
     final cred = await helperAuth.createUserWithEmailAndPassword(email: email, password: password);
     final uid = cred.user!.uid;
     await helperAuth.signOut();
@@ -159,9 +157,68 @@ class Session {
       'lockedDeviceId': null,
       'deviceName': null,
       'sessionAuthTime': null,
+      'minAuthTime': 0,
     });
     batch.set(db.doc('publicPositions/$uid'), {'title': title, 'loginEmail': email, 'order': order});
+    batch.set(db.doc('positionSecrets/$uid'), {'password': password, 'updatedAt': FieldValue.serverTimestamp()});
     await batch.commit();
+  }
+
+  /// Second Firebase instance, so the owner can act on another account
+  /// without being signed out.
+  static Future<FirebaseAuth> _helperAuth() async {
+    FirebaseApp helper;
+    try {
+      helper = Firebase.app('creator');
+    } catch (_) {
+      helper = await Firebase.initializeApp(name: 'creator', options: Firebase.app().options);
+    }
+    return FirebaseAuth.instanceFor(app: helper);
+  }
+
+  /// Owner only: the saved password of a position (null if created before the vault existed).
+  static Future<String?> savedPassword(String uid) async =>
+      (await db.doc('positionSecrets/$uid').get()).data()?['password'] as String?;
+
+  /// Owner only: rename a position everywhere.
+  static Future<void> renamePosition(String uid, String title) {
+    final batch = db.batch();
+    batch.update(db.doc('positions/$uid'), {'title': title});
+    batch.update(db.doc('publicPositions/$uid'), {'title': title});
+    return batch.commit();
+  }
+
+  /// Owner only: set a new password for a position (e.g. handing it to a new person).
+  /// The phone currently using it is signed out right away, and the next
+  /// phone that signs in with the new password takes the position.
+  static Future<void> resetPositionPassword({
+    required String uid,
+    required String newPassword,
+    String? currentPassword,
+  }) async {
+    final current = currentPassword ?? await savedPassword(uid);
+    if (current == null) throw StateError('no-current-password');
+    final email = (await db.doc('publicPositions/$uid').get()).data()?['loginEmail'] as String;
+    final auth = await _helperAuth();
+    try {
+      final cred = await auth.signInWithEmailAndPassword(email: email, password: current);
+      await cred.user!.updatePassword(newPassword);
+      await auth.signOut();
+      // Sign in once with the new password: only sign-ins from now on may claim the position.
+      final fresh = await auth.signInWithEmailAndPassword(email: email, password: newPassword);
+      final cutoff = await _authTime(fresh.user!);
+      final batch = db.batch();
+      batch.update(db.doc('positions/$uid'), {
+        'lockedDeviceId': null,
+        'deviceName': null,
+        'sessionAuthTime': null,
+        'minAuthTime': cutoff,
+      });
+      batch.set(db.doc('positionSecrets/$uid'), {'password': newPassword, 'updatedAt': FieldValue.serverTimestamp()});
+      await batch.commit();
+    } finally {
+      await auth.signOut();
+    }
   }
 
   /// Admin approves a phone: it becomes the approved one, the old phone is cut off.
@@ -187,7 +244,7 @@ class Session {
         'decidedAt': FieldValue.serverTimestamp(),
       });
 
-  /// Change own password. Re-authenticating starts a new sign-in session,
+  /// Owner changes their own password. Re-authenticating starts a new sign-in session,
   /// so the phone re-claims its (own) lock right after.
   static Future<void> changePassword(String current, String next) async {
     final user = FirebaseAuth.instance.currentUser!;
@@ -235,6 +292,9 @@ String errorText(Object e) {
   if (e is FirebaseException) {
     if (e.code == 'permission-denied') return 'ليس لديك صلاحية لهذا الإجراء';
     return e.message ?? e.code;
+  }
+  if (e is StateError && e.message == 'no-current-password') {
+    return 'اكتب كلمة المرور الحالية لهذا المنصب';
   }
   return e.toString();
 }

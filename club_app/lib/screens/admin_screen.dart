@@ -84,6 +84,80 @@ class _AdminScreenState extends State<AdminScreen> {
     }, 'تمت إضافة "$t" ✓ أعطِ صاحبه كلمة المرور');
   }
 
+  /// One-field dialog. Returns the trimmed text, or null if cancelled.
+  Future<String?> _ask(String title, String label, {String initial = '', String? hint}) async {
+    final c = TextEditingController(text: initial);
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (d) => AlertDialog(
+        title: Text(title),
+        content: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+          if (hint != null) ...[
+            Text(hint, style: const TextStyle(color: AppColors.grey, fontSize: 12, height: 1.5)),
+            const SizedBox(height: 10),
+          ],
+          TextField(controller: c, autofocus: true, decoration: InputDecoration(labelText: label)),
+        ]),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(d, false), child: const Text('إلغاء')),
+          FilledButton(onPressed: () => Navigator.pop(d, true), child: const Text('حفظ')),
+        ],
+      ),
+    );
+    final text = c.text.trim();
+    c.dispose();
+    return ok == true ? text : null;
+  }
+
+  Future<void> _rename(String uid, String current) async {
+    final t = await _ask('تغيير اسم المنصب', 'الاسم الجديد', initial: current);
+    if (t == null || t.isEmpty || t == current) return;
+    await _run(() async {
+      await Session.renamePosition(uid, t);
+      widget.onPositionsChanged();
+    }, 'تم تغيير الاسم ✓');
+  }
+
+  Future<void> _changePassword(String uid, String title) async {
+    String? saved;
+    try {
+      saved = await Session.savedPassword(uid);
+    } catch (_) {}
+    String? current;
+    if (saved == null) {
+      current = await _ask('كلمة المرور الحالية', 'كلمة المرور الحالية لـ "$title"',
+          hint: 'هذا المنصب أُنشئ قبل حفظ كلمات المرور، اكتبها مرة واحدة فقط.');
+      if (current == null || current.isEmpty) return;
+    }
+    final next = await _ask('كلمة مرور جديدة لـ "$title"', 'كلمة المرور الجديدة (8 أحرف على الأقل)',
+        hint: 'الجهاز الذي يستخدم هذا المنصب الآن سيخرج فوراً، وأول من يدخل بالكلمة الجديدة يستلم المنصب.');
+    if (next == null) return;
+    if (next.length < 8) {
+      if (mounted) showSnack(context, 'كلمة المرور 8 أحرف على الأقل');
+      return;
+    }
+    await _run(() => Session.resetPositionPassword(uid: uid, newPassword: next, currentPassword: current),
+        'تم تغيير كلمة المرور ✓ أعطِها لصاحب المنصب');
+  }
+
+  Future<void> _showPassword(String title, String uid) async {
+    String text;
+    try {
+      text = await Session.savedPassword(uid) ?? 'غير محفوظة (غيّرها من القائمة لتُحفظ)';
+    } catch (e) {
+      text = errorText(e);
+    }
+    if (!mounted) return;
+    await showDialog<void>(
+      context: context,
+      builder: (d) => AlertDialog(
+        title: Text(title),
+        content: SelectableText(text, textDirection: TextDirection.ltr, style: const TextStyle(fontSize: 20)),
+        actions: [TextButton(onPressed: () => Navigator.pop(d), child: const Text('إغلاق'))],
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final me = widget.me;
@@ -139,7 +213,7 @@ class _AdminScreenState extends State<AdminScreen> {
         const SizedBox(height: 12),
         const _Title('المناصب'),
         const Text(
-          'لتسليم منصب لشخص جديد: أعطه كلمة المرور، وعندما يدخل يظهر طلبه هنا، وافق عليه. بعدها يغيّر كلمة المرور من "حسابي".',
+          'لتسليم منصب لشخص جديد: اضغط ⋮ بجانبه ← "تغيير كلمة المرور"، وأعطِ الكلمة الجديدة للشخص الجديد. الجهاز القديم يخرج فوراً.',
           style: TextStyle(color: AppColors.grey, fontSize: 12, height: 1.5),
         ),
         const SizedBox(height: 8),
@@ -163,6 +237,26 @@ class _AdminScreenState extends State<AdminScreen> {
                       ),
                       title: Text(p['title'] as String? ?? d.id),
                       subtitle: Text('${roleLabel(role)} • ${device ?? 'لم يدخل بعد'}'),
+                      trailing: me.isOwner && role != 'owner'
+                          ? PopupMenuButton<String>(
+                              onSelected: (v) {
+                                final title = p['title'] as String? ?? d.id;
+                                switch (v) {
+                                  case 'rename':
+                                    _rename(d.id, title);
+                                  case 'password':
+                                    _changePassword(d.id, title);
+                                  case 'show':
+                                    _showPassword(title, d.id);
+                                }
+                              },
+                              itemBuilder: (_) => const [
+                                PopupMenuItem(value: 'rename', child: Text('تغيير الاسم')),
+                                PopupMenuItem(value: 'password', child: Text('تغيير كلمة المرور')),
+                                PopupMenuItem(value: 'show', child: Text('عرض كلمة المرور')),
+                              ],
+                            )
+                          : null,
                     );
                   }),
               ]),

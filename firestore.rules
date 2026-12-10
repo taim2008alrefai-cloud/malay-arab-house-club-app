@@ -60,13 +60,23 @@ service cloud.firestore {
           && onlyChanges(['lockedDeviceId', 'deviceName', 'sessionAuthTime'])
           && request.resource.data.sessionAuthTime == thisSession()
           && request.resource.data.lockedDeviceId is string
+          // After the owner sets a new password, only sign-ins made after that count.
+          && thisSession() >= resource.data.get('minAuthTime', 0)
           && (resource.data.lockedDeviceId == null
               || resource.data.lockedDeviceId == request.resource.data.lockedDeviceId))
         // Any admin may approve a new phone for any position (including the owner's,
         // so a lost owner phone can be recovered). The new phone still had to know
         // that position's password to file the request.
         || (isAdmin()
-          && onlyChanges(['lockedDeviceId', 'deviceName', 'sessionAuthTime']))
+          && onlyChanges(['lockedDeviceId', 'deviceName', 'sessionAuthTime'])
+          && request.resource.data.sessionAuthTime is int
+          && request.resource.data.sessionAuthTime >= resource.data.get('minAuthTime', 0))
+        // Owner sets a new password for a position: frees it and cuts off older sign-ins.
+        || (isOwner() && pid != request.auth.uid
+          && onlyChanges(['lockedDeviceId', 'deviceName', 'sessionAuthTime', 'minAuthTime'])
+          && request.resource.data.lockedDeviceId == null
+          && request.resource.data.sessionAuthTime == null
+          && request.resource.data.minAuthTime is int)
         // Rename / deactivate: admins manage members; only the owner manages admins.
         || (isAdmin() && pid != request.auth.uid
           && (me().role == 'owner' || resource.data.role == 'member')
@@ -77,6 +87,12 @@ service cloud.firestore {
           && request.resource.data.role in ['admin', 'member']);
 
       allow delete: if isOwner() && pid != request.auth.uid;
+    }
+
+    // ---------- position passwords (owner only) ----------
+    // Lets the owner see and change every position's password (free plan has no admin server).
+    match /positionSecrets/{pid} {
+      allow read, write: if isOwner() && pid != request.auth.uid;
     }
 
     // ---------- device approval requests ----------
