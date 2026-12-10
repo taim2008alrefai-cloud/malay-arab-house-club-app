@@ -95,6 +95,17 @@ service cloud.firestore {
       allow read, write: if isOwner() && pid != request.auth.uid;
     }
 
+    // ---------- ntfy channels (lock-screen notifications) ----------
+    // Each position's secret ntfy topic. Any active member may read it to send them a push.
+    match /pushTopics/{pid} {
+      allow read: if active();
+      allow create, update: if active() && request.auth.uid == pid
+        && request.resource.data.keys().hasOnly(['topic'])
+        && request.resource.data.topic is string
+        && request.resource.data.topic.size() >= 20
+        && request.resource.data.topic.size() <= 64;
+    }
+
     // ---------- device approval requests ----------
     // id = "{uid}_{deviceId}". Written by the blocked phone, decided by an admin.
     match /deviceRequests/{reqId} {

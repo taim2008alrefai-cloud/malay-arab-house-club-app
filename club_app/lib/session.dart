@@ -1,10 +1,12 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:device_info_plus/device_info_plus.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:flutter/foundation.dart';
+import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:uuid/uuid.dart';
 
@@ -12,6 +14,10 @@ final db = FirebaseFirestore.instance;
 
 const emailDomain = 'club.local';
 const ownerEmail = 'owner@$emailDomain';
+
+/// Lock-screen notifications go through ntfy.sh (free, no server of our own).
+const ntfyServer = 'https://ntfy.sh';
+const webAppUrl = 'https://taim2008alrefai-cloud.github.io/malay-arab-house-club-app/';
 
 enum ClaimResult { approved, pending }
 
@@ -255,17 +261,46 @@ class Session {
     await claimDevice(requestIfDenied: false);
   }
 
-  /// In-app notification (the 🔔 bell).
+  /// This position's secret ntfy channel, created the first time it's needed.
+  static Future<String> myPushTopic() async {
+    final uid = FirebaseAuth.instance.currentUser!.uid;
+    final ref = db.doc('pushTopics/$uid');
+    final existing = (await ref.get()).data()?['topic'] as String?;
+    if (existing != null) return existing;
+    final topic = 'baitarabi-${const Uuid().v4().replaceAll('-', '')}';
+    await ref.set({'topic': topic});
+    return topic;
+  }
+
+  /// Sends a lock-screen notification through ntfy. Never throws.
+  static Future<void> push(String topic, String title, String message) async {
+    try {
+      await http
+          .post(
+            Uri.parse(ntfyServer),
+            headers: {'Content-Type': 'application/json'},
+            body: jsonEncode({'topic': topic, 'title': title, 'message': message, 'click': webAppUrl}),
+          )
+          .timeout(const Duration(seconds: 8));
+    } catch (_) {}
+  }
+
+  /// In-app notification (the 🔔 bell) + lock-screen push if the person set up ntfy.
   static Future<void> notify({
     required String to,
     required String type,
     required String title,
     required String body,
     String? taskId,
-  }) {
+  }) async {
     final from = FirebaseAuth.instance.currentUser!.uid;
-    if (to == from) return Future.value();
-    return db.collection('notifications').add({
+    if (to == from) return;
+    try {
+      final topic = (await db.doc('pushTopics/$to').get()).data()?['topic'] as String?;
+      // Short text only: ntfy is a third-party server.
+      if (topic != null) unawaited(push(topic, title, body.length > 80 ? '${body.substring(0, 80)}…' : body));
+    } catch (_) {}
+    await db.collection('notifications').add({
       'to': to,
       'from': from,
       'type': type,
