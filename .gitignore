@@ -3,3 +3,8 @@
 # Never commit service-account keys
 *serviceAccount*.json
 *-firebase-adminsdk-*.json
+
+# Signing key (comes from GitHub secrets)
+*.p12
+*.jks
+*.keystore

@@ -29,11 +29,25 @@ android {
         versionName = flutter.versionName
     }
 
+    // Permanent release key (GitHub secrets, written to android/upload.p12 by CI).
+    // The same key every build, so updates install over the old app.
+    val keystoreFile = rootProject.file("upload.p12")
+    val keystorePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
+    signingConfigs {
+        if (keystoreFile.exists() && keystorePassword != null) {
+            create("release") {
+                storeFile = keystoreFile
+                storeType = "PKCS12"
+                storePassword = keystorePassword
+                keyAlias = "upload"
+                keyPassword = keystorePassword
+            }
+        }
+    }
+
     buildTypes {
         release {
-            // TODO: Add your own signing config for the release build.
-            // Signing with the debug keys for now, so `flutter run --release` works.
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
         }
     }
 }

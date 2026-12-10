@@ -47,7 +47,15 @@ jobs:
         with:
           path: club_app/build/web
 
-      - run: flutter build apk --release --split-per-abi
+      - name: Build APK (signed with the permanent key)
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          if [ -z "$ANDROID_KEYSTORE_BASE64" ]; then echo "::error::Signing key secret missing"; exit 1; fi
+          echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > android/upload.p12
+          flutter build apk --release --split-per-abi
+          rm -f android/upload.p12
       - uses: actions/upload-artifact@v4
         with:
           name: club-app-apk
